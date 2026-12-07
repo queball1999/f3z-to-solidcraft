@@ -17,11 +17,13 @@ from .solid_oracle import Mesh
 APP_NAME = "f3z-to-solidcraft"
 # Name of the log file, without extension.
 SCRIPT_NAME = "f3z2solvecraft"
-# Extension of a saved design. SolidCraft 0.6 writes it as a zip container; older builds write plain JSON under the same name.
-DESIGN_SUFFIX = ".solidcraft"
+# Extension of a saved design. SolidCraft saves new designs as .sc since it moved
+# them off .solidcraft; 0.6 and newer write a zip container whatever the name.
+DESIGN_SUFFIX = ".sc"
 # Extensions a design may be saved under when asked for by name: .json makes
-# SolidCraft 0.6 write plain JSON, .solvecraft is the extension from before 0.6.
-DESIGN_SUFFIXES = {DESIGN_SUFFIX, ".json", ".solvecraft"}
+# SolidCraft 0.6 and newer write plain JSON, .solidcraft is the extension of
+# builds from before .sc, and .solvecraft the one from before 0.6.
+DESIGN_SUFFIXES = {DESIGN_SUFFIX, ".solidcraft", ".json", ".solvecraft"}
 
 # Bounding boxes closer than this (mm) count as the same size.
 BOUNDS_TOLERANCE = 0.05
@@ -99,7 +101,8 @@ class Solid:
     What a set of bodies measures: the thing a rebuild and its original are compared by.
     """
 
-    volume: float
+    #: None when SolidCraft cannot close the bodies into a solid, so has no volume for them.
+    volume: float | None
     low: list[float]
     high: list[float]
     faces: int
@@ -113,6 +116,16 @@ class Solid:
         - Its extent along x, y and z in millimetres.
         """
         return [round(self.high[i] - self.low[i], 4) for i in range(3)]
+
+    @property
+    def volume_text(self) -> str:
+        """
+        Give the volume for a report.
+
+        Returns:
+        - The volume in mm3, or a note that there is none.
+        """
+        return "volume unknown (open surfaces)" if self.volume is None else f"volume {self.volume:.1f} mm3"
 
     def inside_bounds_of(self, other: Solid) -> bool:
         """
@@ -138,7 +151,9 @@ class Solid:
         Returns:
         - Why the two are not the same solid, or an empty string when they are.
         """
-        if abs(self.volume - other.volume) > VOLUME_TOLERANCE * max(abs(other.volume), 1.0):
+        if self.volume is None or other.volume is None:
+            pass  # only the bounds can be compared
+        elif abs(self.volume - other.volume) > VOLUME_TOLERANCE * max(abs(other.volume), 1.0):
             return f"volume {self.volume:.1f} against {other.volume:.1f} mm3"
         if any(abs(a - b) > BOUNDS_TOLERANCE for a, b in zip(self.low + self.high, other.low + other.high, strict=True)):
             return f"bounds {self.low}..{self.high} against {other.low}..{other.high}"
@@ -158,8 +173,9 @@ def measured(bodies: list[dict]) -> Solid | None:
     boxes = [body["bbox"] for body in bodies if body.get("bbox")]
     if not boxes:
         return None
+    volumes = [body.get("volume_mm3") for body in bodies]
     return Solid(
-        volume=sum(body.get("volume_mm3") or 0.0 for body in bodies),
+        volume=None if None in volumes else sum(volumes),
         low=[round(min(box["min"][i] for box in boxes), 4) for i in range(3)],
         high=[round(max(box["max"][i] for box in boxes), 4) for i in range(3)],
         faces=sum(body.get("faces") or 0 for body in bodies),

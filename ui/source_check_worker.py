@@ -34,7 +34,7 @@ class SourceCheckWorker(QThread):
 
     def run(self) -> None:
         """
-        Keep the folders and the Fusion files, and count the rest.
+        Keep the folders and the Fusion and FreeCAD files, and count the rest.
         """
         usable: list[tuple[Path, bool]] = []
         for path in self.paths:

@@ -1,0 +1,3 @@
+# No MSVC linker is installed on the build machine; the GNU toolchain links with MinGW gcc.
+[toolchain]
+channel = "stable-x86_64-pc-windows-gnu"

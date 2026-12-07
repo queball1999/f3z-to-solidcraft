@@ -1,4 +1,4 @@
-.PHONY: help run save open gui setup create-venv recreate-venv activate-venv cadmpeg check lint log clean clean-logs
+.PHONY: help run save open gui setup create-venv recreate-venv activate-venv cadmpeg check lint log clean clean-logs \n	rust-setup rust-build rust-run rust-save rust-open rust-gui rust-lint rust-log rust-clean
 
 MAIN := main.py
 
@@ -23,6 +23,15 @@ VENV_DIR := $(APP_DIR)\venv
 VENV_PYTHON := $(VENV_DIR)\Scripts\python.exe
 PYTHON := "$(VENV_PYTHON)"
 LOG_FILE := $(APP_DIR)\logs\f3z2solvecraft.log
+
+# The Rust port (rust-port\): built outside the project folder too, as the share is slow
+# to build on. Its setup script gets the patched cadmpeg source and writes .cargo\config.toml.
+RUST_DIR := rust-port
+RUST_TARGET := $(APP_DIR)\rust-target
+RUST_EXE := "$(RUST_TARGET)\release\f3z2sc.exe"
+RUST_LOG := $(APP_DIR)\logs\f3z2sc.log
+RUST_TOOLCHAIN := stable-x86_64-pc-windows-gnu
+RUST_SETUP = powershell -NoProfile -ExecutionPolicy Bypass -File $(RUST_DIR)\tools\setup.ps1 -Step $(1)
 
 # The Fusion file to convert, or a folder of them, and any extra options for main.py:
 #   make run FILE="C:\path\to\design.f3z"
@@ -62,9 +71,20 @@ help:
 	@echo   make log             - Show the end of the log file
 	@echo   make clean           - Remove __pycache__ and leftover temporary run folders
 	@echo   make clean-logs      - Remove the log files
+	@echo.
+	@echo The Rust port (rust-port\, f3z2sc.exe) takes the same FILE, FOLDER, RECURSIVE and ARGS:
+	@echo   make rust-setup      - Get the patched cadmpeg source, write .cargo\config.toml and build (about 8 minutes)
+	@echo   make rust-build      - Build f3z2sc.exe again after a change
+	@echo   make rust-run FILE=...  - Convert with the port, then ask whether to save or open
+	@echo   make rust-save FILE=... - Convert with the port and save without asking
+	@echo   make rust-open FILE=... - Convert with the port and open the result in the SolidCraft UI
+	@echo   make rust-gui        - Open the port's window; FILE or FOLDER starts it with one
+	@echo   make rust-lint       - Run clippy on the port
+	@echo   make rust-log        - Show the end of the port's log file
+	@echo   make rust-clean      - Remove the port's leftover temporary run folders
 
 # FILE or FOLDER is required by the three targets that convert.
-run save open: require-source
+run save open rust-run rust-save rust-open: require-source
 
 .PHONY: require-source
 require-source:
@@ -133,3 +153,36 @@ clean:
 
 clean-logs:
 	@if exist "$(APP_DIR)\logs" (rmdir /s /q "$(APP_DIR)\logs" & echo Removed $(APP_DIR)\logs) else (echo No logs to remove)
+
+# The Rust port. Every target but rust-setup and rust-build needs it built once.
+rust-setup:
+	@$(call RUST_SETUP,all)
+
+rust-build:
+	@$(call RUST_SETUP,build)
+
+.PHONY: require-rust
+require-rust:
+	@if not exist $(RUST_EXE) (echo f3z2sc.exe is not built yet: run make rust-setup & exit /b 1)
+
+rust-run: require-rust
+	@$(RUST_EXE) "$(SOURCE)" $(ARGS)
+
+rust-save: require-rust
+	@$(RUST_EXE) "$(SOURCE)" --save $(ARGS)
+
+rust-open: require-rust
+	@$(RUST_EXE) "$(SOURCE)" --open $(ARGS)
+
+rust-gui: require-rust
+	@$(RUST_EXE) --gui $(if $(strip $(SOURCE)),"$(SOURCE)") $(ARGS)
+
+rust-lint:
+	@cd $(RUST_DIR) && set "CARGO_TARGET_DIR=$(RUST_TARGET)" && set "PATH=C:\msys64\mingw64\bin;%PATH%" && cargo +$(RUST_TOOLCHAIN) clippy --release
+
+rust-log:
+	@if exist "$(RUST_LOG)" (powershell -NoProfile -Command "Get-Content -LiteralPath '$(RUST_LOG)' -Tail 40") else (echo No log yet at $(RUST_LOG))
+
+# Each port run leaves a temporary folder (the original solid's STEP); safe to remove once it has finished.
+rust-clean:
+	@powershell -NoProfile -Command "& { 		$$runs = @(Get-ChildItem -LiteralPath $$env:TEMP -Directory -Filter 'f3z2sc-*'); 		foreach ($$run in $$runs) { Remove-Item -LiteralPath $$run.FullName -Recurse -Force }; 		Write-Host ('Removed ' + $$runs.Count + ' temporary run folder(s)') 	}"

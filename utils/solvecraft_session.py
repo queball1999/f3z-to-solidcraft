@@ -16,6 +16,8 @@ logger = logging.getLogger(__name__)
 
 #: Seconds SolidCraft is given to exit once its input is closed.
 CLOSE_TIMEOUT = 30
+#: Seconds SolidCraft is given to print its usage text.
+HELP_TIMEOUT = 30
 #: Names of the headless command line, newest first. SolidCraft was called
 #: SolveCraft before 0.5; from 0.5 the old name is a shim that prints a
 #: deprecation warning, so the new name is used wherever it exists.
@@ -47,6 +49,8 @@ class Config:
     solidcraft_dir: Path
     output_dir: Path | None
     cadmpeg: Path
+    #: A fillet or chamfer of more edges than this is made in groups of at most this many; 0 tries all edges as one first.
+    fillet_split_edges: int = 0
 
     @property
     def cli(self) -> Path:
@@ -81,6 +85,34 @@ def path_setting(raw: dict, key: str) -> Path | None:
     - The path with environment variables and ``~`` expanded, or None when the setting is empty.
     """
     return Path(os.path.expandvars(raw[key])).expanduser() if raw.get(key) else None
+
+
+def count_setting(raw: dict, key: str) -> int:
+    """
+    Read one whole number of zero or more from the configuration.
+
+    Args:
+    - raw: The parsed configuration file, with command-line settings merged in.
+    - key: The setting's name.
+
+    Returns:
+    - The number, or 0 when the setting is missing or empty.
+
+    Raises:
+    - ConversionError: If the setting is not a whole number of zero or more.
+    """
+    value = raw.get(key)
+    if value in (None, ""):
+        return 0
+    try:
+        number = int(value)
+    except (TypeError, ValueError) as error:
+        logger.error("The setting %s is %r, not a whole number", key, value)
+        raise ConversionError(f"the setting {key} must be a whole number, not {value!r}") from error
+    if number < 0:
+        logger.error("The setting %s is %d, below zero", key, number)
+        raise ConversionError(f"the setting {key} must be 0 or more, not {number}")
+    return number
 
 
 def read_settings(path: Path) -> dict:
@@ -127,7 +159,7 @@ def load_config(path: Path | None, overrides: dict[str, str | None] | None = Non
     raw = raw | given
     # solvecraft_dir is the setting's name from before SolidCraft was renamed; a configuration that still uses it keeps working.
     folder = path_setting(raw, "solidcraft_dir") or path_setting(raw, "solvecraft_dir") or Path()
-    config = Config(folder, path_setting(raw, "output_dir"), path_setting(raw, "cadmpeg") or Path())
+    config = Config(folder, path_setting(raw, "output_dir"), path_setting(raw, "cadmpeg") or Path(), count_setting(raw, "fillet_split_edges"))
     if not config.cli.is_file():
         logger.error("None of %s found in %s", CLI_NAMES, config.solidcraft_dir)
         raise ConversionError(f"{CLI_NAMES[0]} not found in {config.solidcraft_dir} (set solidcraft_dir in the configuration, or pass --solidcraft-dir)")
@@ -135,14 +167,38 @@ def load_config(path: Path | None, overrides: dict[str, str | None] | None = Non
         logger.error("cadmpeg not found at %s", config.cadmpeg)
         raise ConversionError(f"cadmpeg not found at {config.cadmpeg} (set cadmpeg in the configuration, or pass --cadmpeg); it reads the Fusion timeline")
     logger.info(
-        "Configuration from %s%s: SolidCraft in %s, cadmpeg at %s, output to %s",
+        "Configuration from %s%s: SolidCraft in %s, cadmpeg at %s, output to %s, fillets split above %s edges",
         path or "the command line",
         f" with {sorted(given)} from the command line" if given and path else "",
         config.cli,
         config.cadmpeg,
         config.output_dir or "the source's folder",
+        config.fillet_split_edges or "no number of",
     )
     return config
+
+
+def supports_headless(cli: Path) -> bool:
+    """
+    Tell whether this SolidCraft's MCP server takes ``--headless``.
+
+    Builds that can attach to a running window take it; older ones refuse
+    an option they do not know, so its usage text is checked first.
+
+    Args:
+    - cli: The ``solidcraft-cli`` executable.
+
+    Returns:
+    - True when ``--headless`` appears in its usage text.
+    """
+    try:
+        shown = subprocess.run([str(cli), "--help"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=HELP_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        logger.error("Could not read the usage text of %s: %r", cli, error)
+        return False
+    found = "--headless" in shown.stdout + shown.stderr
+    logger.debug("%s %s --headless", cli, "takes" if found else "does not take")
+    return found
 
 
 class Session:
@@ -163,9 +219,11 @@ class Session:
         """
         # SolidCraft after 0.9.0 keeps a session's files to the folders it is told of; earlier ones ignore the option.
         allowed = [word for folder in dict.fromkeys(folders) for word in ("--allow-path", str(folder))]
+        # Newer builds drive a running SolidCraft window instead of a session of their own unless told --headless.
+        headless = ["--headless"] if supports_headless(cli) else []
         try:
             self.process = subprocess.Popen(
-                [str(cli), "mcp", *allowed], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8"
+                [str(cli), "mcp", *headless, *allowed], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8"
             )
         except OSError as error:
             logger.error("Could not start %s: %s", cli, error)

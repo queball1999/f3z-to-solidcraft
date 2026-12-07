@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 WINDOW_TITLE = "f3z to SolidCraft"
 # The line under the title in the window's header.
-APP_TAGLINE = "Convert Fusion .f3z and .f3d designs to SolidCraft, keeping the feature history"
+APP_TAGLINE = "Convert Fusion .f3z and .f3d designs and FreeCAD .FCStd files to SolidCraft, keeping the feature history"
 # The SolidCraft logo: the application icon, and the picture in the header.
 ICON_PATH = PROJECT_DIR / "assets" / "icon.png"
 # Side of the logo in the header, in pixels.
@@ -33,7 +33,7 @@ LOGO_SIZE = 52
 # Groups the window under its own taskbar button, with its own icon, instead of Python's.
 APP_USER_MODEL_ID = "f3z-to-solidcraft.converter"
 # The file dialog's filter for sources.
-SOURCE_FILTER = "Fusion designs (*.f3z *.f3d)"
+SOURCE_FILTER = "Fusion and FreeCAD designs (*.f3z *.f3d *.FCStd)"
 # The source list grows with its rows up to this many, then scrolls.
 VISIBLE_SOURCES = 4
 # How spare height is shared out: a third to the upload section and two thirds to the run log. The
@@ -160,7 +160,7 @@ class ConverterWindow(QMainWindow):
         Args:
         - parent: The layout it goes in.
         """
-        self.drop_zone = DropZone("Drop Fusion files or folders here", "")
+        self.drop_zone = DropZone("Drop Fusion or FreeCAD files or folders here", "")
         self.drop_zone.paths_dropped.connect(self.add_paths)
         self.drop_zone.clicked.connect(self.choose_files)
         parent.addWidget(self.drop_zone, 1)
@@ -211,7 +211,7 @@ class ConverterWindow(QMainWindow):
         layout.setSpacing(10)
 
         self.output_field = PathField("Choose where designs are saved", "Next to each source file")
-        self.output_field.setToolTip("Each source saves NAME.solidcraft, NAME.script.json and NAME.report.txt here")
+        self.output_field.setToolTip("Each source saves NAME.sc, NAME.script.json and NAME.report.txt here")
         form = QFormLayout()
         form.setContentsMargins(0, 0, 0, 0)
         form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
@@ -510,24 +510,24 @@ class ConverterWindow(QMainWindow):
                 self.source_list.addItem(f"{path}\\" if is_folder else str(path))
         logger.info("Sources now %d; ignored %d of %d added", len(self.sources), ignored, len(usable) + ignored)
         if ignored:
-            self.set_status(f"Ignored {ignored} item(s) that are not .f3z or .f3d files or folders", "warning")
+            self.set_status(f"Ignored {ignored} item(s) that are not .f3z, .f3d or .FCStd files or folders", "warning")
         else:
             self.set_status("")
         self.refresh_state()
 
     def choose_files(self) -> None:
         """
-        Ask for Fusion files and add them.
+        Ask for Fusion and FreeCAD files and add them.
         """
-        chosen, _ = QFileDialog.getOpenFileNames(self, "Choose Fusion files", "", SOURCE_FILTER)
+        chosen, _ = QFileDialog.getOpenFileNames(self, "Choose Fusion or FreeCAD files", "", SOURCE_FILTER)
         if chosen:
             self.add_paths([Path(name) for name in chosen])
 
     def choose_folder(self) -> None:
         """
-        Ask for a folder of Fusion files and add it.
+        Ask for a folder of Fusion and FreeCAD files and add it.
         """
-        chosen = QFileDialog.getExistingDirectory(self, "Choose a folder of Fusion files")
+        chosen = QFileDialog.getExistingDirectory(self, "Choose a folder of Fusion or FreeCAD files")
         if chosen:
             self.add_paths([Path(chosen)])
 
@@ -584,8 +584,8 @@ class ConverterWindow(QMainWindow):
             self.drop_zone.title.setText(f"{len(self.sources)} item(s) to convert")
             self.drop_zone.hint.setText("Drop more, or click to choose files")
         else:
-            self.drop_zone.title.setText("Drop Fusion files or folders here")
-            self.drop_zone.hint.setText(".f3z and .f3d, or click to choose files")
+            self.drop_zone.title.setText("Drop Fusion or FreeCAD files or folders here")
+            self.drop_zone.hint.setText(".f3z, .f3d and .FCStd, or click to choose files")
         self.source_panel.setVisible(has_sources or checking)
         self.fit_source_list()
         self.output.setVisible(has_sources)
@@ -666,6 +666,7 @@ class ConverterWindow(QMainWindow):
                 "solidcraft_dir": self.solidcraft_field.text(),
                 "cadmpeg": self.cadmpeg_field.text(),
                 "output_dir": self.output_field.text(),
+                "fillet_split_edges": self.args.fillet_split_edges,
             },
         )
 

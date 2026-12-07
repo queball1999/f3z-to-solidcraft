@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import math
@@ -17,16 +18,123 @@ from .conversion_errors import ConversionError
 logger = logging.getLogger(__name__)
 
 CM_TO_MM = 10.0
+#: Two sketch points closer than this (mm) are the same point.
+LOOSE_TOLERANCE = 1e-3
+#: Most loose ends paired up into conics; more would take too long to try.
+MAX_CONIC_ENDS = 8
 #: Chords an arc is cut into for the inside-a-loop test, per full turn.
 ARC_CHORDS = 48
+#: Chords each Bezier piece of a spline is cut into for the same test.
+SPLINE_STEPS = 16
+#: A sketch line shorter than this (mm) is left out: it is no curve.
+DEGENERATE_LENGTH = 1e-4
 #: What ezf3d raises on a record it cannot read.
 EZF3D_ERRORS = (model.Ef3dError, struct.error, ValueError, KeyError, IndexError)
+
+
+def nurbs_point(degree: int, knots: list[float], control: np.ndarray, t: float) -> np.ndarray:
+    """
+    Evaluate a non-rational B-spline by de Boor's algorithm.
+
+    Args:
+    - degree: Its degree.
+    - knots: Its knot vector.
+    - control: Its control points, one row each.
+    - t: The parameter, inside the knots' working range.
+
+    Returns:
+    - The point at t.
+    """
+    count = len(control)
+    span = degree
+    while span < count - 1 and knots[span + 1] <= t:
+        span += 1
+    d = [control[j + span - degree].astype(float) for j in range(degree + 1)]
+    for r in range(1, degree + 1):
+        for j in range(degree, r - 1, -1):
+            low, high = knots[j + span - degree], knots[j + 1 + span - r]
+            alpha = 0.0 if high == low else (t - low) / (high - low)
+            d[j] = (1.0 - alpha) * d[j - 1] + alpha * d[j]
+    return d[degree]
+
+
+def elevate(points: np.ndarray) -> np.ndarray:
+    """
+    Raise a Bezier curve's degree by one without changing its shape.
+
+    Args:
+    - points: Its control points, one row each.
+
+    Returns:
+    - One more control point for the same curve.
+    """
+    n = len(points)
+    raised = [points[0]]
+    raised += [(i / n) * points[i - 1] + (1 - i / n) * points[i] for i in range(1, n)]
+    raised.append(points[-1])
+    return np.array(raised)
+
+
+def bezier_pieces(data: dict) -> list[list[tuple[float, float]]] | None:
+    """
+    Split a NURBS sketch curve into the Bezier pieces SolidCraft draws exactly.
+
+    A control point spline with degree + 1 points is one Bezier piece, and every
+    knot span of a non-rational B-spline is a polynomial: its Bezier points are
+    found by sampling it and solving the Bernstein system, then raised to the
+    degree SolidCraft has, 3 or 5.
+
+    Args:
+    - data: The curve's geometry as cadmpeg decodes it.
+
+    Returns:
+    - Each piece's control points, 4 or 6 of them, first to last; None for a
+      rational curve or one of a degree above 5.
+    """
+    degree, knots = int(data["degree"]), [float(k) for k in data["knots"]]
+    control = np.array([[p["u"], p["v"]] for p in data["control_points"]], float)
+    weights = data.get("weights") or []
+    if degree < 1 or degree > 5 or (weights and max(weights) - min(weights) > 1e-12):
+        return None
+    target = 3 if degree <= 3 else 5
+    low, high = knots[degree], knots[len(control)]
+    breaks = sorted({k for k in knots if low <= k <= high})
+    samples = [i / degree for i in range(degree + 1)]
+    bernstein = np.array([[math.comb(degree, i) * s**i * (1 - s) ** (degree - i) for i in range(degree + 1)] for s in samples])
+    pieces: list[list[tuple[float, float]]] = []
+    for start, end in zip(breaks, breaks[1:], strict=False):
+        if end - start <= 1e-12:
+            continue
+        values = np.array([nurbs_point(degree, knots, control, start + (end - start) * s) for s in samples])
+        points = np.linalg.solve(bernstein, values)
+        while len(points) < target + 1:
+            points = elevate(points)
+        piece = [tuple(map(float, p)) for p in points]
+        if pieces:
+            piece[0] = pieces[-1][-1]
+        pieces.append(piece)
+    return pieces
+
+
+def bezier_at(points: list[tuple[float, float]], s: float) -> tuple[float, float]:
+    """
+    Evaluate a Bezier curve.
+
+    Args:
+    - points: Its control points.
+    - s: The parameter, 0 to 1.
+
+    Returns:
+    - The point at s.
+    """
+    n = len(points) - 1
+    return tuple(sum(math.comb(n, i) * (1 - s) ** (n - i) * s**i * p[k] for i, p in enumerate(points)) for k in (0, 1))
 
 
 @dataclass
 class Curve:
     """
-    A sketch line, arc or circle, in the sketch's own millimetres.
+    A sketch line, arc, circle or NURBS spline, in the sketch's own millimetres.
     """
 
     id: str
@@ -43,6 +151,10 @@ class Curve:
         """
         if self.kind == "line":
             return [(self.data["start"]["u"], self.data["start"]["v"]), (self.data["end"]["u"], self.data["end"]["v"])]
+        if self.kind == "nurbs":
+            pieces = bezier_pieces(self.data) or []
+            points = [bezier_at(piece, i / SPLINE_STEPS) for piece in pieces for i in range(SPLINE_STEPS)]
+            return points + [pieces[-1][-1]] if pieces else [(p["u"], p["v"]) for p in self.data["control_points"]]
         cu, cv, radius = self.data["center"]["u"], self.data["center"]["v"], self.data["radius"]
         start, end = (0.0, math.tau) if self.kind == "circle" else (self.data["start_angle"], self.data["end_angle"])
         sweep = (end - start) % math.tau or math.tau
@@ -244,6 +356,8 @@ class Design:
     parameters: list = field(default_factory=list)
     #: Cylinders of the finished solid: (point on axis, axis, radius), mm.
     cylinders: list[tuple[np.ndarray, np.ndarray, float]] = field(default_factory=list)
+    #: Axes of the finished solid's cylinders, cones and tori: (point on axis, direction), mm.
+    turn_axes: list[tuple[np.ndarray, np.ndarray]] = field(default_factory=list)
     #: ASM edge slot -> the end points the file records for it, mm.
     edge_ends: dict[int, list[tuple[np.ndarray, np.ndarray]]] = field(default_factory=dict)
     #: The document's file name inside the archive, which a design inserting it refers to.
@@ -318,6 +432,26 @@ def sketch_frame(record: dict, placements: dict[int, list]) -> tuple[np.ndarray,
     return (origin @ normal) * normal, x_dir, y_dir, normal
 
 
+def is_degenerate(geometry: dict) -> bool:
+    """
+    Tell whether a sketch line is too short to be one.
+
+    Some sketches hold lines one millionth of a millimetre long, which Fusion
+    leaves out of its profiles; SolidCraft would make each one a region of its
+    own and a hole in the region around it.
+
+    Args:
+    - geometry: The curve's geometry as cadmpeg decodes it.
+
+    Returns:
+    - True for a line shorter than DEGENERATE_LENGTH.
+    """
+    if geometry["kind"] != "line":
+        return False
+    start, end = geometry["start"], geometry["end"]
+    return math.hypot(end["u"] - start["u"], end["v"] - start["v"]) < DEGENERATE_LENGTH
+
+
 def build_sketch(record: dict, entities: list[dict], constraints: list[dict], placements: dict[int, list]) -> Sketch:
     """
     Build a sketch from its CADIR records.
@@ -335,7 +469,7 @@ def build_sketch(record: dict, entities: list[dict], constraints: list[dict], pl
     curves = {
         entity["id"]: Curve(entity["id"], entity["geometry"]["kind"], bool(entity.get("construction")), entity["geometry"])
         for entity in entities
-        if entity["geometry"]["kind"] in ("line", "arc", "circle")
+        if entity["geometry"]["kind"] in ("line", "arc", "circle", "nurbs") and not is_degenerate(entity["geometry"])
     }
     points = {
         entity["id"]: (float(entity["geometry"]["position"]["u"]), float(entity["geometry"]["position"]["v"]))
@@ -344,6 +478,78 @@ def build_sketch(record: dict, entities: list[dict], constraints: list[dict], pl
     }
     loops = [[item["entity"] for item in loop] for loop in record.get("profiles", [])]
     return Sketch(record["id"], origin, x_dir, y_dir, normal, curves, loops, points, constraints)
+
+
+def loose_ends(sketch: Sketch) -> list[tuple[float, float]]:
+    """
+    Find the curve ends no other curve meets.
+
+    Args:
+    - sketch: The sketch.
+
+    Returns:
+    - Each loose end, (u, v).
+    """
+    ends = [
+        end
+        for curve in sketch.curves.values()
+        if curve.kind in ("line", "arc", "nurbs") and not curve.construction
+        for end in (curve.polyline()[0], curve.polyline()[-1])
+    ]
+    return [end for number, end in enumerate(ends) if not any(math.dist(end, other) < LOOSE_TOLERANCE for k, other in enumerate(ends) if k != number)]
+
+
+def lone_points(sketch: Sketch) -> list[tuple[float, float]]:
+    """
+    Find the sketch points that are no curve's end or centre.
+
+    Args:
+    - sketch: The sketch.
+
+    Returns:
+    - Each such point once, (u, v).
+    """
+    used = [end for curve in sketch.curves.values() if curve.kind != "circle" for end in (curve.polyline()[0], curve.polyline()[-1])]
+    used += [(curve.data["center"]["u"], curve.data["center"]["v"]) for curve in sketch.curves.values() if curve.kind in ("arc", "circle")]
+    lone: list[tuple[float, float]] = []
+    for point in sketch.points.values():
+        if all(math.dist(point, other) >= LOOSE_TOLERANCE for other in used + lone):
+            lone.append(point)
+    return lone
+
+
+def conic_guesses(sketch: Sketch) -> list[tuple[tuple[float, float], tuple[float, float], tuple[float, float]]]:
+    """
+    Work out the conic curves a sketch had, which cadmpeg does not decode.
+
+    A conic is drawn from a start through the pull of an apex point to an end.
+    cadmpeg drops the curve but keeps its apex as a point that no curve uses,
+    and its ends show as loose ends of the curves beside it. When there are
+    exactly two loose ends per such point, each point is paired with two ends
+    so the conics are as short as they can be.
+
+    Args:
+    - sketch: The sketch.
+
+    Returns:
+    - (start, apex, end) for each conic, or nothing when the sketch shows no
+      such gap or it cannot be paired up.
+    """
+    apexes, ends = lone_points(sketch), loose_ends(sketch)
+    if not apexes or len(ends) != 2 * len(apexes) or len(ends) > MAX_CONIC_ENDS:
+        return []
+    best, best_length = [], math.inf
+    for order in itertools.permutations(range(len(ends))):
+        pairs = [(ends[order[2 * k]], apex, ends[order[2 * k + 1]]) for k, apex in enumerate(apexes)]
+        # Each pair is counted once whichever end comes first.
+        if any(order[2 * k] > order[2 * k + 1] for k in range(len(apexes))):
+            continue
+        if any(abs((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])) < LOOSE_TOLERANCE for a, b, c in pairs):
+            continue
+        length = sum(math.dist(a, b) + math.dist(b, c) for a, b, c in pairs)
+        if length < best_length:
+            best, best_length = pairs, length
+    return best
 
 
 def dump_cadir(cadmpeg: Path, f3d: Path) -> dict:
@@ -361,8 +567,11 @@ def dump_cadir(cadmpeg: Path, f3d: Path) -> dict:
     - ConversionError: If cadmpeg cannot be run, fails, or writes something unreadable.
     """
     target = f3d.with_suffix(".cadir.json")
+    # The document is always Fusion; without the format named, cadmpeg guesses from
+    # its content and refuses some small documents as ambiguous between f3d, FCStd and STEP.
+    command = [str(cadmpeg), "dump", str(f3d), "--input-format", "f3d", "-o", str(target), "--force"]
     try:
-        subprocess.run([str(cadmpeg), "dump", str(f3d), "-o", str(target), "--force"], capture_output=True, check=True)
+        subprocess.run(command, capture_output=True, check=True)
         return json.loads(target.read_text(encoding="utf-8"))
     except subprocess.CalledProcessError as error:
         detail = error.stderr.decode("utf-8", "replace").strip()
@@ -476,6 +685,8 @@ def read_cylinders(design: Design, records: dict) -> None:
         geometry = surface.get("geometry", {})
         if geometry.get("kind") == "cylinder":
             design.cylinders.append((vector(geometry["origin"]), vector(geometry["axis"]), float(geometry["radius"])))
+        if geometry.get("kind") in ("cylinder", "cone", "torus") and "origin" in geometry and "axis" in geometry:
+            design.turn_axes.append((vector(geometry["origin"]), vector(geometry["axis"])))
 
 
 def read_bounds(design: Design, doc) -> None:

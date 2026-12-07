@@ -31,6 +31,7 @@ from .conversion_common import (
     slug,
 )
 from .conversion_errors import ConversionError
+from .freecad_import import FREECAD_SUFFIXES, check_import, import_freecad, import_report, is_freecad, save_import
 from .fusion_design import Design, dump_cadir, read_design
 from .logging_utils import AppLogger
 from .solid_oracle import Mesh
@@ -42,24 +43,31 @@ logger = logging.getLogger(__name__)
 #: The project folder, which holds main.py and config.yaml.
 PROJECT_DIR = Path(__file__).absolute().parent.parent
 #: The kinds of file a folder is searched for.
-SOURCE_SUFFIXES = {".f3z", ".f3d"}
+SOURCE_SUFFIXES = {".f3z", ".f3d"} | FREECAD_SUFFIXES
 #: The configuration used when --config is not given.
 DEFAULT_CONFIG = PROJECT_DIR / "config.yaml"
+#: Chords in mm to mesh the original solid with, finest first, when SolidCraft refuses its default.
+FALLBACK_CHORDS = (0.02, 0.05, 0.1, 0.2, 0.5, 1.0)
 
 HELP_DESCRIPTION = """\
-Recreate a Fusion .f3z/.f3d design in SolidCraft, feature by feature.
+Recreate a Fusion .f3z/.f3d design or a FreeCAD .FCStd file in SolidCraft, feature by feature.
 
 The Fusion timeline is replayed as SolidCraft features: the same sketches,
 extrudes, holes and fillets, in the same order and under the same names. Each
 part is then measured against its original solid. A report lists what
 became of every timeline step: rebuilt as recorded, rebuilt with parts inferred
-from the finished solid, failed, or skipped."""
+from the finished solid, failed, or skipped.
+
+A FreeCAD .FCStd file is read by SolidCraft's own FreeCAD import (0.42 and
+newer), which rebuilds its sketches and features; the result is checked
+against the file's solids the same way."""
 
 HELP_EPILOG = """\
 examples:
   main.py design.f3z                         convert, then ask whether to save or open
   main.py design.f3z --save                  save next to design.f3z without asking
-  main.py design.f3z --save out\\part.solidcraft --force
+  main.py design.f3z --save out\\part.sc --force
+  main.py bracket.FCStd --save               rebuild a FreeCAD file's history and save it
   main.py design.f3z --save out\\part.json         save the design as plain JSON (SolidCraft 0.6+)
   main.py design.f3z --open                  open a temporary copy in the SolidCraft UI
   main.py design.f3z --save --exact-on-mismatch
@@ -68,10 +76,11 @@ examples:
   main.py C:\\Archive --recursive --save --output-dir D:\\Converted --force
   main.py --gui                              open a window to drop files or folders on
 
-saving writes three files side by side: NAME.solidcraft (the design),
+saving writes three files side by side: NAME.sc (the design),
 NAME.script.json (the commands that build it) and NAME.report.txt.
 SolidCraft 0.6 and newer write the design as a zip container, which 0.5 and
-older cannot open; older builds write plain JSON under the same name.
+older cannot open; older builds write plain JSON under the same name. A build
+from before the .sc extension opens the design when it is saved as .solidcraft.
 
 a folder is converted file by file; one that fails is reported and the rest
 carry on, and a summary is printed at the end. With --output-dir, files of the
@@ -128,6 +137,32 @@ def unpack_document(source: Path, doc, target: Path) -> None:
         raise ConversionError(f"could not unpack {doc.name} from {source.name}: {error}") from error
 
 
+def document_kind(doc) -> str:
+    """
+    The file extension of a document: f3d for a design, fprj, fsch or fbrd for electronics.
+
+    Args:
+    - doc: The document as ezf3d opened it.
+
+    Returns:
+    - The extension, lower case and without its dot.
+    """
+    return doc.source.rsplit("!", 1)[-1].rsplit(".", 1)[-1].lower()
+
+
+def is_3d_design(doc) -> bool:
+    """
+    Whether a document is a Fusion 3D design, the only kind with a solid to rebuild.
+
+    Args:
+    - doc: The document as ezf3d opened it.
+
+    Returns:
+    - True for an .f3d document.
+    """
+    return document_kind(doc) == "f3d"
+
+
 def read_parts(config: Config, source: Path, work: Path, shown: Progress) -> list[Part]:
     """
     Read every document of a Fusion archive.
@@ -153,14 +188,22 @@ def read_parts(config: Config, source: Path, work: Path, shown: Progress) -> lis
         logger.error("Could not open %s: %r", source, error)
         raise ConversionError(f"could not open {source}: {error}") from error
     with root:
-        documents = root.documents()
+        # An electronics archive's root is its project (.fprj) and also holds the
+        # schematic (.fsch) and board (.fbrd); only its .f3d, the board's 3D model,
+        # has a solid. That model then stands in for the root.
+        documents = [doc for doc in root.documents() if is_3d_design(doc)]
+        if not documents:
+            kinds = ", ".join(sorted({document_kind(doc) for doc in root.documents()}))
+            logger.error("%s holds no 3D design, only: %s", source, kinds)
+            raise ConversionError(f"{source.name} holds no 3D design to convert, only electronics documents ({kinds})")
+        main = root if is_3d_design(root) else documents[0]
         # Per document: read it, convert its original solid, set its parameters.
         shown.expect(3 * len(documents))
         for doc in documents[1:] + documents[:1]:
             shown.start(f"{doc.name}: reading the timeline")
             f3d = work / f"{slug(doc.name)}.f3d"
             unpack_document(source, doc, f3d)
-            design = read_design(doc, doc.name, doc is not root, f3d, dump_cadir(config.cadmpeg, f3d))
+            design = read_design(doc, doc.name, doc is not main, f3d, dump_cadir(config.cadmpeg, f3d))
             parts.append(Part(design))
             shown.expect(len(design.features))
             shown.finish(f"{doc.name}: {len(design.features)} timeline steps, {len(design.sketches)} sketches, {len(design.parameters)} parameters")
@@ -185,7 +228,7 @@ def convert_to_step(config: Config, part: Part) -> Path | None:
     step = part.design.f3d.with_suffix(".step")
     try:
         run = subprocess.run(
-            [str(config.cadmpeg), "convert", str(part.design.f3d), "-o", str(step), "--allow-errors"],
+            [str(config.cadmpeg), "convert", str(part.design.f3d), "--input-format", "f3d", "-o", str(step), "--allow-errors"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -229,7 +272,7 @@ def read_original(config: Config, part: Part) -> None:
     try:
         run = subprocess.run([str(config.cli), "eval", str(step)], capture_output=True, text=True, encoding="utf-8")
         reference = measured(json.loads(run.stdout).get("bodies", []))
-        subprocess.run([str(config.cli), "run", "--in", str(step), "--out", str(stl), "--quiet"], capture_output=True)
+        chord = export_mesh(config, part, step, stl)
     except (OSError, json.JSONDecodeError) as error:
         logger.error("%s: SolidCraft could not read %s: %r", part.design.name, step, error)
         reference = None
@@ -237,9 +280,51 @@ def read_original(config: Config, part: Part) -> None:
         part.notes.append("SolidCraft could not read the STEP of the original solid; nothing to check the rebuild against")
         return
     part.step, part.reference = step, reference
+    if reference.volume is None:
+        part.notes.append(
+            "SolidCraft reads the original solid's STEP as open surfaces, not a closed solid, so it has no volume; "
+            "only its bounds are checked"
+        )
     if stl.is_file():
         part.final = Mesh.load(stl)
+    else:
+        part.notes.append("SolidCraft could not mesh the original solid, so nothing was inferred from it")
+    if chord is not None:
+        part.notes.append(f"the original solid was meshed with a {chord} mm chord, since SolidCraft refused a finer one")
     logger.info("%s: original solid %s mm, %d faces", part.design.name, reference.size, reference.faces)
+
+
+def export_mesh(config: Config, part: Part, step: Path, stl: Path) -> float | None:
+    """
+    Write the original solid as triangles, coarser when SolidCraft refuses the default.
+
+    SolidCraft 0.55 refuses to mesh a face whose curves lie further off its
+    edges than the chord allows, and cadmpeg writes some faces that way. A
+    coarser chord then still gives a mesh to infer from.
+
+    Args:
+    - config: Where SolidCraft is.
+    - part: The document, for the log.
+    - step: The original solid as STEP.
+    - stl: The file to write.
+
+    Returns:
+    - The chord in mm when a coarser one than the default was needed; None
+      when the default worked or no chord did.
+
+    Raises:
+    - OSError: If SolidCraft cannot be started.
+    """
+    for chord in (None, *FALLBACK_CHORDS):
+        options = [] if chord is None else ["--chord", str(chord)]
+        run = subprocess.run([str(config.cli), "run", "--in", str(step), "--out", str(stl), "--quiet", *options], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if run.returncode == 0 and stl.is_file():
+            if chord is not None:
+                logger.info("%s: meshed the original solid with a %s mm chord", part.design.name, chord)
+            return chord
+        logger.debug("%s: SolidCraft could not mesh the original solid%s: %s", part.design.name, f" with a {chord} mm chord" if chord else "", run.stderr.strip()[:500])
+    logger.error("%s: SolidCraft could not mesh the original solid with any chord; nothing can be inferred from it", part.design.name)
+    return None
 
 
 def insert_original(session: Session, builder: Builder, part: Part, shown: Progress) -> None:
@@ -291,7 +376,7 @@ def rebuild(config: Config, parts: list[Part], work: Path, shown: Progress) -> S
             if design.linked:
                 session.execute("component.create", {"name": design.name})
                 components.append(design)
-            builder = Builder(session, part, work, [] if design.linked else components, shown)
+            builder = Builder(session, part, work, [] if design.linked else components, shown, config.fillet_split_edges)
             if part.route == "history":
                 builder.run()
             else:
@@ -348,9 +433,9 @@ def part_report(part: Part) -> list[str]:
         width = max((len(o.feature) for o in part.outcomes), default=0)
         lines += [f"  {number:>3}  {o.feature:<{width}}  {o.status:<8}  {o.detail}" for number, o in enumerate(part.outcomes, start=1)]
     if part.result is not None:
-        lines.append(f"    result: size {part.result.size} mm, volume {part.result.volume:.1f} mm3, {part.result.faces} faces")
+        lines.append(f"    result: size {part.result.size} mm, {part.result.volume_text}, {part.result.faces} faces")
     if part.reference is not None:
-        lines.append(f"    original: size {part.reference.size} mm, volume {part.reference.volume:.1f} mm3, {part.reference.faces} faces")
+        lines.append(f"    original: size {part.reference.size} mm, {part.reference.volume_text}, {part.reference.faces} faces")
     problem = check(part)
     lines.append(f"    check: {'MISMATCH: ' + problem if problem else 'same volume and bounds as the original solid'}")
     return lines + [f"    note: {note}" for note in design.notes + part.notes] + [""]
@@ -501,7 +586,7 @@ def choose_target(args, default: Path, ask_path: bool = True) -> Path | None:
 
     Returns:
     - The design's path, or None when an existing design is not to be overwritten.
-      A name given with ``.json`` or ``.solvecraft`` keeps it; any other ends in ``.solidcraft``.
+      A name given with ``.json``, ``.solidcraft`` or ``.solvecraft`` keeps it; any other ends in ``.sc``.
     """
     target = Path(args.save) if args.save else None
     # --save without a path means the default place, without asking; the place
@@ -669,7 +754,7 @@ def parse_arguments() -> argparse.Namespace:
         epilog=HELP_EPILOG.format(config=DEFAULT_CONFIG, log=default_paths()["log_dir"] / f"{SCRIPT_NAME}.log"),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("source", type=Path, nargs="?", metavar="SOURCE", help="the Fusion .f3z or .f3d file to convert, or a folder of them; optional with --gui")
+    parser.add_argument("source", type=Path, nargs="?", metavar="SOURCE", help="the Fusion .f3z or .f3d file or FreeCAD .FCStd file to convert, or a folder of them; optional with --gui")
     parser.add_argument("--recursive", action="store_true", help="when SOURCE is a folder, convert the files in its subfolders too")
     parser.add_argument(
         "--gui",
@@ -683,7 +768,7 @@ def parse_arguments() -> argparse.Namespace:
         nargs="?",
         const="",
         metavar="PATH",
-        help="save the design, its script and the report without asking; PATH is the .solidcraft file, or a .json name for plain JSON, for a single file only "
+        help="save the design, its script and the report without asking; PATH is the .sc file, or a .json name for plain JSON, for a single file only "
         "(default: the source's name in the output folder)",
     )
     result.add_argument("--open", action="store_true", help="open the result in the SolidCraft UI; with --save, opens the saved design")
@@ -707,6 +792,12 @@ def parse_arguments() -> argparse.Namespace:
     )
     settings.add_argument("--cadmpeg", metavar="FILE", help="path of cadmpeg.exe")
     settings.add_argument("--output-dir", metavar="DIR", help="folder saved designs go to (default: beside each source file)")
+    settings.add_argument(
+        "--fillet-split-edges",
+        metavar="N",
+        help="make a fillet or chamfer of more than N edges in groups of at most N, without first trying all its edges as one feature; "
+        "faster on SolidCraft builds that take minutes to refuse a large fillet (0 = off, the default)",
+    )
     args = parser.parse_args()
     if args.source is None and not args.gui:
         parser.error("SOURCE is required unless --gui is given")
@@ -741,17 +832,17 @@ def configuration(args: argparse.Namespace) -> Config:
     Raises:
     - ConversionError: If the file cannot be read or a tool is not where the settings say.
     """
-    overrides = {"solidcraft_dir": args.solidcraft_dir, "cadmpeg": args.cadmpeg, "output_dir": args.output_dir}
+    overrides = {"solidcraft_dir": args.solidcraft_dir, "cadmpeg": args.cadmpeg, "output_dir": args.output_dir, "fillet_split_edges": args.fillet_split_edges}
     return load_config(config_path(args), overrides)
 
 
 def convert_file(config: Config, source: Path, args: argparse.Namespace, choice: str | None = None) -> bool:
     """
-    Convert one Fusion file, print its report, and save or open the result.
+    Convert one Fusion or FreeCAD file, print its report, and save or open the result.
 
     Args:
     - config: Where the tools are and where output goes.
-    - source: The .f3z or .f3d file.
+    - source: The .f3z, .f3d or .FCStd file.
     - args: The command line.
     - choice: What to do with the result, when already decided for a whole folder.
 
@@ -761,6 +852,8 @@ def convert_file(config: Config, source: Path, args: argparse.Namespace, choice:
     Raises:
     - ConversionError: If the conversion cannot be done.
     """
+    if is_freecad(source):
+        return convert_freecad_file(config, source, args, choice)
     logger.info("Converting %s", source)
     work = make_work_folder()
     parts, commands = convert(config, source, work, args.exact_on_mismatch)
@@ -772,19 +865,61 @@ def convert_file(config: Config, source: Path, args: argparse.Namespace, choice:
     return not any(check(part) for part in parts)
 
 
+def convert_freecad_file(config: Config, source: Path, args: argparse.Namespace, choice: str | None = None) -> bool:
+    """
+    Import one FreeCAD file through SolidCraft, print its report, and save or open the result.
+
+    Args:
+    - config: Where SolidCraft is and where output goes.
+    - source: The .FCStd file.
+    - args: The command line.
+    - choice: What to do with the result, when already decided for a whole folder.
+
+    Returns:
+    - Whether the design matches the file's solids.
+
+    Raises:
+    - ConversionError: If SolidCraft cannot open or save the file.
+    """
+    logger.info("Converting %s through SolidCraft's FreeCAD import", source)
+    work = make_work_folder()
+    name = f"{source.stem}{DESIGN_SUFFIX}"
+    with Progress() as shown:
+        outcome = import_freecad(config, source, work, name, shown)
+    text = import_report(outcome)
+    logger.info("Report for %s:\n%s", source.name, text)
+    print()
+    print(text)
+    decided = choice is not None
+    choice = choice if decided else choose_action(args)
+    if choice == "s":
+        design = choose_target(args, (config.output_dir or source.parent) / name, ask_path=not decided)
+        if design is not None:
+            save_import(config, outcome, text, design)
+            print(f"Saved {design}")
+            if args.open:
+                open_design(config, design)
+    elif choice == "o":
+        open_design(config, outcome.saved)
+        print(f"Opened {outcome.saved} (a temporary copy; use Save As in the app to keep it)")
+    else:
+        logger.info("Nothing saved or opened")
+    return not check_import(outcome)
+
+
 def find_sources(folder: Path, recursive: bool) -> list[Path]:
     """
-    List the Fusion files in a folder.
+    List the Fusion and FreeCAD files in a folder.
 
     Args:
     - folder: The folder.
     - recursive: Whether to look in its subfolders too.
 
     Returns:
-    - Its .f3z and .f3d files, sorted by path.
+    - Its .f3z, .f3d and .FCStd files, sorted by path.
 
     Raises:
-    - ConversionError: If the folder cannot be read or holds no Fusion file.
+    - ConversionError: If the folder cannot be read or holds no file to convert.
     """
     try:
         found = folder.rglob("*") if recursive else folder.iterdir()
@@ -794,14 +929,14 @@ def find_sources(folder: Path, recursive: bool) -> list[Path]:
         raise ConversionError(f"could not list {folder}: {error}") from error
     if not sources:
         where = "or its subfolders" if recursive else "(use --recursive to look in subfolders)"
-        raise ConversionError(f"no .f3z or .f3d file in {folder} {where}")
-    logger.info("Found %d Fusion files in %s%s", len(sources), folder, " and its subfolders" if recursive else "")
+        raise ConversionError(f"no .f3z, .f3d or .FCStd file in {folder} {where}")
+    logger.info("Found %d source files in %s%s", len(sources), folder, " and its subfolders" if recursive else "")
     return sources
 
 
 def convert_folder(config: Config, sources: list[Path], args: argparse.Namespace) -> int:
     """
-    Convert every Fusion file of a folder, carrying on past one that fails.
+    Convert every Fusion and FreeCAD file of a folder, carrying on past one that fails.
 
     What to do with the results is decided once, before the first file, so the
     run does not stop to ask after each.
@@ -814,7 +949,7 @@ def convert_folder(config: Config, sources: list[Path], args: argparse.Namespace
     Returns:
     - How many files could not be converted.
     """
-    print(f"{len(sources)} Fusion files to convert.")
+    print(f"{len(sources)} files to convert.")
     choice = choose_action(args, many=True)
     results: list[tuple[Path, str]] = []
     for number, source in enumerate(sources, start=1):

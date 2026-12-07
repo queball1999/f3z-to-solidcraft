@@ -9,7 +9,8 @@ from PySide6.QtCore import QObject, QThread, Signal
 
 from utils.conversion_common import DESIGN_SUFFIX
 from utils.conversion_errors import ConversionCancelled, ConversionError
-from utils.converter import check, convert, find_sources, make_work_folder, report, save_result
+from utils.converter import check, convert, find_sources, make_work_folder, open_design, report, save_result
+from utils.freecad_import import check_import, import_freecad, import_report, is_freecad, save_import
 from utils.solvecraft_session import Config, load_config
 
 logger = logging.getLogger(__name__)
@@ -159,7 +160,7 @@ class ConversionWorker(QThread):
 
     def gather_sources(self) -> list[Path]:
         """
-        List the files to convert: the dropped files, and the Fusion files of the dropped folders.
+        List the files to convert: the dropped files, and the Fusion and FreeCAD files of the dropped folders.
 
         Returns:
         - The files, each once, in the order they were found.
@@ -175,11 +176,11 @@ class ConversionWorker(QThread):
             try:
                 sources += find_sources(item, self.options.recursive)
             except ConversionError as error:
-                # One folder without Fusion files does not stop the others.
+                # One folder without files to convert does not stop the others.
                 self.noted.emit(f"Skipped: {error}")
         sources = list(dict.fromkeys(sources))
         if not sources:
-            raise ConversionError("there is no .f3z or .f3d file to convert")
+            raise ConversionError("there is no .f3z, .f3d or .FCStd file to convert")
         return sources
 
     def convert_source(self, config: Config, source: Path) -> tuple[str, str]:
@@ -188,7 +189,7 @@ class ConversionWorker(QThread):
 
         Args:
         - config: Where the tools are and where output goes.
-        - source: The .f3z or .f3d file.
+        - source: The .f3z, .f3d or .FCStd file.
 
         Returns:
         - The outcome, and a sentence about it.
@@ -201,6 +202,8 @@ class ConversionWorker(QThread):
         if design.exists() and not self.options.force:
             logger.info("%s exists and was not overwritten", design)
             return NOT_SAVED, f"{design} exists (tick Overwrite existing designs)"
+        if is_freecad(source):
+            return self.import_source(config, source, design)
         logger.info("Converting %s", source)
         parts, commands = convert(config, source, make_work_folder(), self.options.exact_on_mismatch, self.shown)
         text = report(parts)
@@ -210,6 +213,34 @@ class ConversionWorker(QThread):
         if any(check(part) for part in parts):
             return MISMATCH, f"saved {design}; it does NOT match its original (see {design.with_suffix('.report.txt').name})"
         return CONVERTED, f"saved {design}; it matches its original"
+
+    def import_source(self, config: Config, source: Path, design: Path) -> tuple[str, str]:
+        """
+        Import one FreeCAD file through SolidCraft and save the design, its script and the report.
+
+        Args:
+        - config: Where SolidCraft is and where output goes.
+        - source: The .FCStd file.
+        - design: Where the design is saved.
+
+        Returns:
+        - The outcome, and a sentence about it.
+
+        Raises:
+        - ConversionError: If SolidCraft cannot open or save the file.
+        """
+        logger.info("Converting %s through SolidCraft's FreeCAD import", source)
+        with self.shown as shown:
+            outcome = import_freecad(config, source, make_work_folder(), design.name, shown)
+        text = import_report(outcome)
+        logger.info("Report for %s:\n%s", source.name, text)
+        save_import(config, outcome, text, design)
+        self.saved.append(design)
+        if self.options.also_open:
+            open_design(config, design)
+        if check_import(outcome):
+            return MISMATCH, f"saved {design}; it does NOT match the file's solids (see {design.with_suffix('.report.txt').name})"
+        return CONVERTED, f"saved {design}; it matches the file's solids"
 
     def convert_all(self, config: Config, sources: list[Path]) -> int:
         """

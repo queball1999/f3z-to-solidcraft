@@ -1,6 +1,6 @@
 # f3z-to-solidcraft
 
-Convert Autodesk Fusion `.f3z` and `.f3d` designs into [SolidCraft](https://github.com/bherbruck/solidcraft) designs, keeping the feature history.
+Convert Autodesk Fusion `.f3z` and `.f3d` designs, and FreeCAD `.FCStd` files, into [SolidCraft](https://github.com/tangency-labs/solidcraft) designs, keeping the feature history.
 
 The converter replays the Fusion timeline as SolidCraft features. You get the same sketches, extrudes, holes and fillets, in the same order and with the same names. Each part is then measured against its original solid, and a report tells you what matched and what did not.
 
@@ -17,7 +17,7 @@ No design matches its original fully yet.
 Known issues:
 
 * SolidCraft refuses to fillet or chamfer some edges that Fusion accepts, so those edges stay sharp.
-* SolidCraft (as of 10/13/2026) refuses to join some curved bodies that only touch, so that material is left as a body of its own.
+* SolidCraft 0.11.1 refuses to join some curved bodies that only touch, so that material is left as a body of its own. The fix is in SolidCraft's main branch (#1164) and is not in a release yet.
 * The check against the original can report a mismatch that is not in the rebuild, because cadmpeg alters some round surfaces of the original solid.
 
 Each of these is described under Known limits below.
@@ -50,12 +50,12 @@ Known limits:
 * A constraint or dimension is kept only if the sketch stays exactly where it was drawn. One that SolidCraft refuses, or that moves a curve, is taken back and counted in the report.
 * The file does not say which region a sweep carries, and names its path only by the number of curves. Both are worked out from the finished solid and the drawn sketches.
 * The placement of a linked component has only been tested on a component placed at the origin. A moved or turned placement is checked against what SolidCraft reports, but the units cadmpeg gives it in are assumed to be millimetres.
-* SolidCraft refuses to fillet or chamfer some edge combinations that Fusion accepts. The converter treats the edges SolidCraft allows and reports the rest. This is still so in SolidCraft 0.8, where each refusal also takes about three seconds instead of a fraction of one. To keep that short, edges that run on into one another are tried as one, and an edge SolidCraft refuses on its own is not tried again.
-* SolidCraft's "hole at sketch points" mode removes the wrong material. The converter makes one hole feature per position instead. This is still so in SolidCraft 0.8.
-* SolidCraft 0.8 refuses to join curved bodies that only touch, where 0.6 moved the new material a little to make them overlap. When a join by an extrude or a sweep is refused, the converter makes the material as a body of its own and says so in the report. The part then has the right volume and size, in more than one body.
+* SolidCraft refuses to fillet or chamfer some edge combinations that Fusion accepts. The converter treats the edges SolidCraft allows and reports the rest. This is still so in SolidCraft 0.11.1. In 0.8 each refusal also took about three seconds instead of a fraction of one. To keep that short, edges that run on into one another are tried as one, and an edge SolidCraft refuses on its own is not tried again.
+* Before SolidCraft 0.10, the "hole at sketch points" mode removes the wrong material. The converter makes one hole feature at the sketch's points, as Fusion does, and checks the material it removes. When that is wrong, it makes one hole feature per position instead.
+* SolidCraft 0.8 to 0.11.1 refuse to join curved bodies that only touch, where 0.6 moved the new material a little to make them overlap. When a join by an extrude or a sweep is refused, the converter makes the material as a body of its own and says so in the report. The part then has the right volume and size, in more than one body.
 * When two extrudes use the same sketch, the file may not say which regions each one takes. The converter gives a region to the later extrude when its material in the finished solid stops short of the earlier extrude's length.
 * A fillet or chamfer whose edges are on material an earlier failed step should have made is reported as failed. It does not guess other edges instead.
-* The check can report a mismatch that is not in the rebuild. cadmpeg alters some round surfaces to write the original solid as STEP, and the report has a note when it does. In one test design, a corner mount, four rounded edges around its holes come out bulging the wrong way, as rings of material, which adds about 500 mm3 to the original's volume of about 45000 mm3. Away from those rings the rebuilt mount is within about 25 mm3 of the original, at the corners where SolidCraft does not round two short edges. cadmpeg 0.6.1 writes the same rings, so the pinned 0.5.5 is kept.
+* The check can report a mismatch that is not in the rebuild. cadmpeg alters some round surfaces to write the original solid as STEP, and the report has a note when it does. In one test design, a corner mount, four rounded edges around its holes come out bulging the wrong way, as rings of material, which adds about 500 mm3 to the original's volume of about 45000 mm3. Away from those rings the rebuilt mount is within about 25 mm3 of the original, at the corners where SolidCraft does not round two short edges. cadmpeg 0.6.1 writes the same rings, so the pinned 0.5.5 is kept. Setup builds 0.5.5 from source with two changes: it also reads Fusion manifest revisions 16 to 18, which 0.5.5 refuses and later releases read with the same grammar as 15 and 19, and it takes the board model Fusion makes from an electronics design as that document's design, which 0.5.5 passes over because Fusion marks it with a sub-type. Releases from 0.6 on lay out their dump differently, and the converter does not read that layout yet.
 
 ## How it works
 
@@ -67,7 +67,9 @@ The Fusion file does not store everything needed to replay a feature. The conver
 
 Commands are sent to SolidCraft one at a time through `solidcraft-cli`. A command that fails is reported and the rest of the timeline carries on. The commands that worked are saved as a script.
 
-Each timeline step ends up with one of four results:
+A FreeCAD `.FCStd` file takes a shorter route. SolidCraft 0.42 and newer read FreeCAD files themselves and rebuild their sketches and features (Pad, Pocket, Revolution, Groove, Fillet, Chamfer and primitives). The converter opens the file twice in a private SolidCraft session: once for its solids alone, to have something to check against, and once with its history. When SolidCraft cannot rebuild the history so it makes what the file holds, it brings in the solids only and says why; the report shows this. The file is copied to a local temporary folder first, because SolidCraft's session does not open files on a network drive.
+
+Each Fusion timeline step ends up with one of four results:
 
 | Result | Meaning |
 |---|---|
@@ -79,7 +81,7 @@ Each timeline step ends up with one of four results:
 ## Requirements
 
 * Windows
-* [SolidCraft](https://github.com/bherbruck/solidcraft) portable build, which provides `solidcraft-cli.exe` and `solidcraft.exe`. Builds older than 0.5 name them `solvecraft-cli.exe` and `solvecraft.exe`, and those work too.
+* [SolidCraft](https://github.com/tangency-labs/solidcraft/releases) portable build, which provides `solidcraft-cli.exe` and `solidcraft.exe`. 0.42.0 is the newest the converter is written for. Builds older than 0.5 name them `solvecraft-cli.exe` and `solvecraft.exe`, and those work too. FreeCAD files need 0.42 or newer.
 * [uv](https://docs.astral.sh/uv/), which creates the Python 3.13 environment
 * GNU Make
 * Rust with the `stable-x86_64-pc-windows-gnu` toolchain and a MinGW `gcc`, used to build cadmpeg
@@ -170,7 +172,7 @@ Run `main.py --help` for the full list of options.
 
 | Option | What it does |
 |---|---|
-| `--save [PATH]` | Save without asking. `PATH` is the `.solidcraft` file and is for a single file only. Give it a `.json` name to save plain JSON instead (SolidCraft 0.6 and newer). |
+| `--save [PATH]` | Save without asking. `PATH` is the `.sc` file and is for a single file only. Give it a `.json` name to save plain JSON instead (SolidCraft 0.6 and newer), or a `.solidcraft` name for a SolidCraft build older than 0.25. |
 | `--open` | Open the result in the SolidCraft UI |
 | `--force` | Overwrite an existing design |
 | `--recursive` | With a folder, include its subfolders |
@@ -180,6 +182,7 @@ Run `main.py --help` for the full list of options.
 | `--solidcraft-dir DIR` | Override `solidcraft_dir` from the configuration |
 | `--cadmpeg FILE` | Override `cadmpeg` from the configuration |
 | `--output-dir DIR` | Override `output_dir` from the configuration |
+| `--fillet-split-edges N` | Override `fillet_split_edges` from the configuration. A fillet or chamfer of more than `N` edges is made in groups of at most `N`, without first trying all its edges as one feature. 0 turns it off. |
 
 ## Configuration
 
@@ -187,14 +190,20 @@ Run `main.py --help` for the full list of options.
 
 ```yaml
 # Folder holding solidcraft-cli.exe and solidcraft.exe.
-solidcraft_dir: 'C:\Tools\solidcraft-0.8.0-windows-x64-portable'
+solidcraft_dir: 'C:\Tools\solidcraft-0.42.0-windows-x64-portable'
 
 # Path of cadmpeg.exe. "make cadmpeg" installs it here.
-cadmpeg: '%LOCALAPPDATA%\f3z-to-solidcraft\cadmpeg\bin\cadmpeg.exe'
+cadmpeg: '%LOCALAPPDATA%\f3z-to-solidcraft\cadmpeg-0.5.5-rev18-pcb\bin\cadmpeg.exe'
 
 # Where saved designs go. Empty means next to the source file.
 output_dir: ''
+
+# Make a fillet or chamfer of more edges than this in groups of at most
+# this many. 0 = off.
+fillet_split_edges: 0
 ```
+
+`fillet_split_edges` is for SolidCraft builds that are slow to refuse a large fillet. SolidCraft 0.55 took about 20 minutes to refuse one fillet of 152 edges, and the converter tries such a set twice before splitting it. With the setting at 24, the same part took about 6 minutes and rounded the same edges, in 19 fillet features instead of a few. Each run of edges is tried on its own first; the runs SolidCraft takes are made in groups, and a group it refuses is halved and tried again.
 
 Environment variables such as `%LOCALAPPDATA%` are expanded. A command line option always wins over the same setting in the file.
 
@@ -204,8 +213,8 @@ Saving writes three files side by side:
 
 | File | Contents |
 |---|---|
-| `NAME.solidcraft` | The SolidCraft design |
-| `NAME.script.json` | The commands that build the design. You can replay it with `solidcraft-cli run`. |
+| `NAME.sc` | The SolidCraft design |
+| `NAME.script.json` | The commands that build the design. You can replay it with `solidcraft-cli run`. For a FreeCAD file it is the design's history as `solidcraft-cli script` writes it. |
 | `NAME.report.txt` | What became of every timeline step, and the check against the original |
 
 The report ends with one of these lines:
@@ -215,9 +224,9 @@ RESULT: every part matches its original
 RESULT: NOT every part matches its original
 ```
 
-A part matches when its volume and bounding box equal those of the original solid.
+A part matches when its volume and bounding box equal those of the original solid. A FreeCAD file's report ends with `RESULT: the design matches the file's solids` or `RESULT: the design does NOT match the file's solids`.
 
-SolidCraft 0.6 and newer save the design as a zip container. SolidCraft 0.5 and older cannot open it, as a container or as JSON. Older builds still work with the converter: they write plain JSON under the same `.solidcraft` name. A design can be opened by the build that saved it and by newer ones, not by older ones: SolidCraft 0.7 and 0.8 each changed the format, so one saved through 0.8 does not open in 0.7 or 0.6. Designs saved as `.solvecraft` by earlier versions of the converter still open in every build.
+SolidCraft 0.25 and newer name new designs `.sc`, and still open and save `.solidcraft` designs under their own name. The converter saves `.sc` unless `--save` names another extension. SolidCraft 0.6 and newer save the design as a zip container. SolidCraft 0.5 and older cannot open it, as a container or as JSON. Older builds still work with the converter: they write plain JSON under the same `.solidcraft` name. A design can be opened by the build that saved it and by newer ones, not by older ones: SolidCraft 0.7, 0.8, 0.9, 0.10 and 0.11 each changed the format, so one saved through 0.11.1 (format `solidcraft/20`) opens only in 0.11 and newer. Designs saved as `.solvecraft` or `.solidcraft` by earlier versions of the converter still open in every build.
 
 ## Logs
 
@@ -257,6 +266,7 @@ utils/
   converter.py           Reads the file, rebuilds it, reports, saves or opens
   timeline_builder.py    Turns each Fusion timeline step into SolidCraft commands
   sketch_constraints.py  Adds a sketch's constraints and dimensions to the drawn sketch
+  freecad_import.py      Opens a FreeCAD file through SolidCraft's own reader and checks it
   fusion_design.py       Reads a Fusion document through cadmpeg and ezf3d
   solvecraft_session.py  Configuration and the session with solidcraft-cli
   solid_oracle.py        Questions asked of the finished solid

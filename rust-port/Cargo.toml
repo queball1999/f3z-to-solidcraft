@@ -1,0 +1,43 @@
+[package]
+name = "f3z2sc"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Rust port of f3z-to-solidcraft: rebuilds Fusion designs in SolidCraft from Mitcad's .f3d decoder"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "f3z2sc"
+path = "src/main.rs"
+
+[dependencies]
+# Mitcad's .f3d/.f3z reader (MIT): the timeline, sketches and feature inputs. Pinned to the commit this port was written against.
+mitcad-f3d = { git = "https://github.com/mitcad/Mitcad", rev = "ab8bc64c756322cf4a6231696b8ef215fb8b25b5" }
+# cadmpeg (Apache-2.0): writes each document's original solid as STEP, to check the rebuild against.
+# setup writes .cargo/config.toml to take these from the local clone carrying the converter's patch
+# (Fusion manifest revisions 16 to 18 and board models); without it they come unpatched from the tag.
+cadmpeg-core = { git = "https://github.com/cadmpeg/cadmpeg", tag = "v0.5.5" }
+cadmpeg-ir = { git = "https://github.com/cadmpeg/cadmpeg", tag = "v0.5.5" }
+cadmpeg-codec-f3d = { git = "https://github.com/cadmpeg/cadmpeg", tag = "v0.5.5" }
+cadmpeg-codec-step = { git = "https://github.com/cadmpeg/cadmpeg", tag = "v0.5.5" }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_yaml = "0.9"
+clap = { version = "4", features = ["derive"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+tempfile = "3"
+log = "0.4"
+simplelog = "0.12"
+anyhow = "1"
+thiserror = "2"
+# The window: egui through eframe, native file dialogs, the logo.
+eframe = { version = "0.33", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
+egui_extras = { version = "0.33", features = ["image"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+rfd = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+
+[profile.release]
+debug = false

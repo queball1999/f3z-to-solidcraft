@@ -24,7 +24,15 @@ PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_DIR="$(cygpath -u "$LOCALAPPDATA")/f3z-to-solidcraft"
 VENV_DIR="$APP_DIR/venv"
 VENV_PYTHON="$VENV_DIR/Scripts/python.exe"
-CADMPEG_DIR="$APP_DIR/cadmpeg"
+# cadmpeg 0.5.5 refuses Fusion manifest revisions 16 to 18, which it reads with the
+# same grammar as 15 and 19; later releases change the dump's layout. So 0.5.5 is
+# built from source with those revisions added, into a folder of its own.
+# It also takes a board model Fusion makes from an electronics design as the
+# document's design: that asset is the only design there, under a sub-type.
+CADMPEG_DIR="$APP_DIR/cadmpeg-0.5.5-rev18-pcb"
+CADMPEG_SOURCE="$APP_DIR/src/cadmpeg-0.5.5"
+CADMPEG_REPO="https://github.com/cadmpeg/cadmpeg"
+CADMPEG_MANIFEST="crates/cadmpeg-codec-f3d/src/manifest.rs"
 CADMPEG="$CADMPEG_DIR/bin/cadmpeg.exe"
 CADMPEG_VERSION="0.5.5"
 LOG_FILE="$APP_DIR/logs/setup.log"
@@ -125,15 +133,37 @@ install_venv() {
     uv pip install --python "$(cygpath -w "$VENV_DIR")" -r "$(cygpath -w "$PROJECT_DIR/requirements.txt")"
 }
 
-# Builds and installs cadmpeg from crates.io if it is missing (about 10 minutes).
+# Builds and installs cadmpeg 0.5.5, patched to read manifest revisions 16 to 18 and board models, if it is missing (about 16 minutes).
 install_cadmpeg() {
     if [ -f "$CADMPEG" ]; then
         log INFO "cadmpeg already installed at $CADMPEG"
         return
     fi
     require_command cargo "Install Rust from https://rustup.rs/"
-    log INFO "Building cadmpeg $CADMPEG_VERSION (about 10 minutes)"
-    cargo "+$RUST_TOOLCHAIN" install cadmpeg --version "$CADMPEG_VERSION" --locked --root "$(cygpath -w "$CADMPEG_DIR")"
+    require_command git "Install Git from https://git-scm.com/"
+    if [ ! -d "$CADMPEG_SOURCE" ]; then
+        log INFO "Fetching the cadmpeg $CADMPEG_VERSION source"
+        git clone --quiet --depth 1 --branch "v$CADMPEG_VERSION" "$CADMPEG_REPO" "$CADMPEG_SOURCE"
+    fi
+    local manifest="$CADMPEG_SOURCE/$CADMPEG_MANIFEST"
+    if grep -q "11 | 12 | 13 | 14 | 15 | 19 | 20 =>" "$manifest"; then
+        log INFO "Adding manifest revisions 16 to 18 to cadmpeg"
+        sed -i 's/11 | 12 | 13 | 14 | 15 | 19 | 20 =>/11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 =>/' "$manifest"
+    elif ! grep -q "11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 =>" "$manifest"; then
+        log ERROR "$manifest does not list the manifest revisions where expected; the patch cannot be applied"
+        return 1
+    fi
+    local design_old='header.asset_type == DESIGN_ASSET_TYPE \&\& header.fusion_subtype.is_none()'
+    local design_new='header.asset_type == DESIGN_ASSET_TYPE \&\& header.fusion_subtype.as_deref().map_or(true, |subtype| subtype == "PCBAssetSubType")'
+    if grep -qF "header.fusion_subtype.is_none()" "$manifest"; then
+        log INFO "Letting cadmpeg read the board model of an electronics design"
+        sed -i "s/$design_old/$design_new/" "$manifest"
+    elif ! grep -qF 'subtype == "PCBAssetSubType"' "$manifest"; then
+        log ERROR "$manifest does not pick the design asset where expected; the patch cannot be applied"
+        return 1
+    fi
+    log INFO "Building cadmpeg $CADMPEG_VERSION with revisions 16 to 18 (about 16 minutes)"
+    cargo "+$RUST_TOOLCHAIN" install --path "$(cygpath -w "$CADMPEG_SOURCE/crates/cadmpeg")" --locked --root "$(cygpath -w "$CADMPEG_DIR")"
 }
 
 # Checks that Python, ezf3d, cadmpeg and SolidCraft are all usable.
