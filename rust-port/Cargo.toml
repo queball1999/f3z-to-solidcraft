@@ -35,6 +35,8 @@ eframe = { version = "0.33", default-features = false, features = ["glow", "defa
 egui_extras = { version = "0.33", features = ["image"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 rfd = "0.15"
+# Reads installed fonts' capital heights, to size sketch text as Fusion does (already in the tree through egui).
+ttf-parser = "0.25"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"

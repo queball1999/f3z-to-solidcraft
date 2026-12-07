@@ -1299,6 +1299,7 @@ dependencies = [
  "simplelog",
  "tempfile",
  "thiserror 2.0.21",
+ "ttf-parser",
  "winreg",
  "zip 2.6.1",
 ]

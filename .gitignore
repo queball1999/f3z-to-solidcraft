@@ -10,6 +10,8 @@ __pycache__/
 # Distribution / packaging
 .Python
 build/
+# The Rust port's rebuild code is source, not build output.
+!rust-port/src/build/
 develop-eggs/
 dist/
 downloads/
