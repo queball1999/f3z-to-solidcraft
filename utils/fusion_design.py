@@ -4,15 +4,18 @@ import itertools
 import json
 import logging
 import math
+import re
 import struct
 import subprocess
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 
 import numpy as np
 from ezf3d import model
 from ezf3d.asm.brep import Shape
 
+from .cadir_ir11 import is_ir11, to_legacy
 from .conversion_errors import ConversionError
 
 logger = logging.getLogger(__name__)
@@ -327,6 +330,8 @@ class Feature:
     dependencies: list[str]
     #: The same timeline entry as ezf3d reads it, for its parameters.
     ez: object | None = None
+    #: The Fusion bodies the entry makes or changes (``f3d:brep:entity#2``); empty when not decoded.
+    outputs: list[str] = field(default_factory=list)
 
     def parameter(self, role: str):
         """
@@ -552,6 +557,30 @@ def conic_guesses(sketch: Sketch) -> list[tuple[tuple[float, float], tuple[float
     return best
 
 
+@cache
+def cadmpeg_version(cadmpeg: Path) -> tuple[int, ...]:
+    """
+    Ask cadmpeg which release it is.
+
+    Releases from 0.6 on take different options and write the IR 11 dump.
+
+    Args:
+    - cadmpeg: The cadmpeg executable.
+
+    Returns:
+    - Its version, as (major, minor, patch); () when it cannot be told.
+    """
+    try:
+        run = subprocess.run([str(cadmpeg), "--version"], check=False, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+    except (OSError, subprocess.SubprocessError) as error:
+        logger.error("cadmpeg --version could not be run: %s", error)
+        return ()
+    found = re.search(r"(\d+)\.(\d+)\.(\d+)", run.stdout + run.stderr)
+    version = tuple(int(part) for part in found.groups()) if found else ()
+    logger.info("cadmpeg at %s is version %s", cadmpeg, ".".join(map(str, version)) or "unknown")
+    return version
+
+
 def dump_cadir(cadmpeg: Path, f3d: Path) -> dict:
     """
     Have cadmpeg decode a Fusion document.
@@ -561,7 +590,8 @@ def dump_cadir(cadmpeg: Path, f3d: Path) -> dict:
     - f3d: The Fusion document.
 
     Returns:
-    - cadmpeg's CADIR dump of it, parsed.
+    - cadmpeg's CADIR dump of it, parsed, in cadmpeg 0.5.5's layout: a dump
+      from cadmpeg 0.7 on (IR 11) is rewritten into it.
 
     Raises:
     - ConversionError: If cadmpeg cannot be run, fails, or writes something unreadable.
@@ -572,7 +602,7 @@ def dump_cadir(cadmpeg: Path, f3d: Path) -> dict:
     command = [str(cadmpeg), "dump", str(f3d), "--input-format", "f3d", "-o", str(target), "--force"]
     try:
         subprocess.run(command, capture_output=True, check=True)
-        return json.loads(target.read_text(encoding="utf-8"))
+        cadir = json.loads(target.read_text(encoding="utf-8"))
     except subprocess.CalledProcessError as error:
         detail = error.stderr.decode("utf-8", "replace").strip()
         logger.error("cadmpeg dump of %s failed with code %s: %s", f3d, error.returncode, detail)
@@ -580,6 +610,14 @@ def dump_cadir(cadmpeg: Path, f3d: Path) -> dict:
     except (OSError, json.JSONDecodeError) as error:
         logger.error("cadmpeg dump of %s could not be run or read: %s", f3d, error)
         raise ConversionError(f"cadmpeg's dump of {f3d.name} could not be run or read: {error}") from error
+    if not is_ir11(cadir):
+        return cadir
+    logger.info("%s: cadmpeg wrote an IR %s dump; reading it as cadmpeg 0.5.5's layout", f3d.name, cadir.get("ir_version"))
+    try:
+        return to_legacy(cadir)
+    except (KeyError, TypeError, ValueError, AttributeError) as error:
+        logger.exception("cadmpeg's IR %s dump of %s could not be rewritten", cadir.get("ir_version"), f3d)
+        raise ConversionError(f"cadmpeg's dump of {f3d.name} is not laid out as expected: {error!r}") from error
 
 
 def read_sketches(design: Design, records: dict, arenas: dict) -> None:
@@ -649,6 +687,7 @@ def read_features(design: Design, records: dict, ez_features: list) -> None:
             definition=record.get("definition") or {},
             dependencies=record.get("dependencies") or [],
             ez=ez_features[record["ordinal"]] if aligned else None,
+            outputs=[item for item in record.get("outputs") or [] if isinstance(item, str)],
         )
         design.features.append(feature)
         design.feature_ids[record["id"]] = feature

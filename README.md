@@ -55,7 +55,9 @@ Known limits:
 * SolidCraft 0.8 to 0.11.1 refuse to join curved bodies that only touch, where 0.6 moved the new material a little to make them overlap. When a join by an extrude or a sweep is refused, the converter makes the material as a body of its own and says so in the report. The part then has the right volume and size, in more than one body.
 * When two extrudes use the same sketch, the file may not say which regions each one takes. The converter gives a region to the later extrude when its material in the finished solid stops short of the earlier extrude's length.
 * A fillet or chamfer whose edges are on material an earlier failed step should have made is reported as failed. It does not guess other edges instead.
-* The check can report a mismatch that is not in the rebuild. cadmpeg alters some round surfaces to write the original solid as STEP, and the report has a note when it does. In one test design, a corner mount, four rounded edges around its holes come out bulging the wrong way, as rings of material, which adds about 500 mm3 to the original's volume of about 45000 mm3. Away from those rings the rebuilt mount is within about 25 mm3 of the original, at the corners where SolidCraft does not round two short edges. cadmpeg 0.6.1 writes the same rings, so the pinned 0.5.5 is kept. Setup builds 0.5.5 from source with two changes: it also reads Fusion manifest revisions 16 to 18, which 0.5.5 refuses and later releases read with the same grammar as 15 and 19, and it takes the board model Fusion makes from an electronics design as that document's design, which 0.5.5 passes over because Fusion marks it with a sub-type. Releases from 0.6 on lay out their dump differently, and the converter does not read that layout yet.
+* The check can report a mismatch that is not in the rebuild. cadmpeg alters some round surfaces to write the original solid as STEP, and the report has a note when it does. In one test design, a corner mount, four rounded edges around its holes come out bulging the wrong way, as rings of material, which adds about 500 mm3 to the original's volume of about 45000 mm3. Away from those rings the rebuilt mount is within about 25 mm3 of the original, at the corners where SolidCraft does not round two short edges. cadmpeg 0.6.1 writes the same rings.
+* Setup installs cadmpeg 0.7.8. It reads designs saved by recent Fusion releases (manifest format 3-2-0-0), which 0.5.5 refuses, and the board model of an electronics design. Releases from 0.7 on lay out their dump as IR 11, which `utils/cadir_ir11` rewrites into 0.5.5's layout before the rebuild reads it. A 0.5.5 built by an earlier setup still works: the converter tells the two layouts apart. 0.7.8 decodes more feature definitions than 0.5.5 did (some extrudes, revolves, sweeps, fillets and chamfers 0.5.5 left undecoded). It gives no extrude profile as a loop index where the regions it stores are bounded by parts of curves; those extrudes take their regions from the finished solid instead.
+* ezf3d reads only part of the timeline of a 3-2-0-0 design. When its timeline is shorter than cadmpeg's, features use plain values instead of parameter expressions, and the report says so.
 
 ## How it works
 
@@ -103,7 +105,7 @@ Each Fusion timeline step ends up with one of four results:
    make setup
    ```
 
-   This creates the Python environment, builds cadmpeg (about 10 minutes the first time) and checks that every tool is found.
+   This creates the Python environment, builds cadmpeg (about 15 minutes the first time) and checks that every tool is found.
 
    Without make, run `.\tools\setup.ps1` in PowerShell or `tools/setup.sh` in Git Bash instead; both do the same three steps.
 
@@ -193,7 +195,7 @@ Run `main.py --help` for the full list of options.
 solidcraft_dir: 'C:\Tools\solidcraft-0.42.0-windows-x64-portable'
 
 # Path of cadmpeg.exe. "make cadmpeg" installs it here.
-cadmpeg: '%LOCALAPPDATA%\f3z-to-solidcraft\cadmpeg-0.5.5-rev18-pcb\bin\cadmpeg.exe'
+cadmpeg: '%LOCALAPPDATA%\f3z-to-solidcraft\cadmpeg-0.7.8\bin\cadmpeg.exe'
 
 # Where saved designs go. Empty means next to the source file.
 output_dir: ''
@@ -268,6 +270,7 @@ utils/
   sketch_constraints.py  Adds a sketch's constraints and dimensions to the drawn sketch
   freecad_import.py      Opens a FreeCAD file through SolidCraft's own reader and checks it
   fusion_design.py       Reads a Fusion document through cadmpeg and ezf3d
+  cadir_ir11/            Rewrites cadmpeg 0.7's IR 11 dump into the 0.5.5 layout the rebuild reads
   solvecraft_session.py  Configuration and the session with solidcraft-cli
   solid_oracle.py        Questions asked of the finished solid
   conversion_common.py   Shared settings, measurements, results and progress display
