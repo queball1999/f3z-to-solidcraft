@@ -766,6 +766,13 @@ class Builder:
         self.before = {body.get("name") for body in session.bodies()}
         #: Names of the bodies this document has made so far.
         self.bodies: list[str] = []
+        #: Fusion body (``f3d:brep:entity#2``) -> the SolidCraft bodies that stand for it.
+        self.fusion_bodies: dict[str, list[str]] = {}
+        #: Bodies made by entries that do not say which Fusion body they made,
+        #: oldest first; the next Fusion body met that has none takes the newest.
+        self.unclaimed: list[str] = []
+        #: The timeline entry being rebuilt.
+        self.feature: Feature | None = None
         self.last_sketch: Sketch | None = None
         #: The sketches drawn so far, in order.
         self.drawn: list[Sketch] = []
@@ -883,6 +890,7 @@ class Builder:
             "WorkPlane": self.work_plane,
             "Component Insert": self.component_insert,
         }
+        self.feature = feature
         build = builders.get(feature.kind)
         if build is None:
             self.done(feature, SKIPPED, f"{feature.kind or 'unknown'} features are not rebuilt yet")
@@ -1780,12 +1788,88 @@ class Builder:
         - operation: ``new``, ``join``, ``cut`` or ``intersect``.
 
         Returns:
-        - A name for a new body, or this document's bodies as targets, so a
-          cut does not reach into another document's.
+        - A name for a new body, or the bodies it acts on as targets: the
+          ones standing for the Fusion bodies the entry changed, so a join
+          does not fuse bodies Fusion kept apart; this document's bodies
+          when the entry does not say, so a cut does not reach into another
+          document's. A join whose Fusion bodies have none yet makes a new
+          body for them instead.
         """
         if operation == "new":
-            return {"body_name": self.design.name if not self.bodies else f"{self.design.name} {len(self.bodies) + 1}"}
-        return {"targets": list(self.bodies)} if self.bodies else {}
+            taken = set(self.bodies)
+            name, number = self.design.name, len(self.bodies) + 1
+            while name in taken:
+                name, number = f"{self.design.name} {number}", number + 1
+            return {"body_name": name}
+        own = self.own_bodies()
+        if not own and operation == "join" and self.feature is not None and self.feature.outputs:
+            # The Fusion body it joins was made by an entry not rebuilt (a new-body
+            # extrude whose profile was not decoded): its material stands in for that
+            # body, rather than fusing every body this document has.
+            logger.warning("%s: %s joins %s, which is not rebuilt, so it is made as a body of its own", self.design.name, self.feature.name, self.feature.outputs)
+            return {"operation": "new"} | self.bodies_for("new")
+        targets = own or list(self.bodies)
+        return {"targets": targets} if targets else {}
+
+    def own_bodies(self) -> list[str]:
+        """
+        The SolidCraft bodies standing for the Fusion bodies the entry being rebuilt changes.
+
+        A Fusion body met for the first time takes the newest body made by an
+        entry that did not say which Fusion body it made (an entry IR 11 has
+        no record of, such as an inferred new-body extrude).
+
+        Returns:
+        - Their names; empty when the entry does not say, or none of them is known.
+        """
+        if self.feature is None:
+            return []
+        present = set(self.bodies)
+        found: list[str] = []
+        for entity in self.feature.outputs:
+            mapped = [body for body in self.fusion_bodies.get(entity, []) if body in present]
+            if not mapped:
+                spare = [body for body in self.unclaimed if body in present]
+                if spare:
+                    mapped = [spare[-1]]
+                    self.unclaimed.remove(spare[-1])
+                    self.fusion_bodies[entity] = mapped
+                    logger.info("%s: %s stands for Fusion's %s", self.design.name, spare[-1], entity)
+            found += mapped
+        return list(dict.fromkeys(found))
+
+    def note_made(self, before: set[str]) -> None:
+        """
+        Record which Fusion bodies the bodies an entry just made stand for.
+
+        Bodies new since `before` go to the entry's Fusion bodies that have no
+        body yet, in order, the last of those taking any left over (a new-body
+        extrude of several apart regions). When all of them already have one
+        (a join SolidCraft made apart), the new bodies join the first one's.
+        An entry that does not say leaves them unclaimed.
+
+        Args:
+        - before: The names of this document's bodies before the entry ran.
+        """
+        self.refresh()
+        made = [body for body in self.bodies if body not in before]
+        if not made:
+            return
+        outputs = self.feature.outputs if self.feature is not None else []
+        if not outputs:
+            self.unclaimed += made
+            return
+        present = set(self.bodies)
+        missing = [entity for entity in outputs if not any(body in present for body in self.fusion_bodies.get(entity, []))]
+        if not missing:
+            self.fusion_bodies.setdefault(outputs[0], []).extend(made)
+            return
+        for index, body in enumerate(made):
+            if index < len(missing):
+                self.fusion_bodies[missing[index]] = [body]
+            else:
+                self.fusion_bodies[missing[-1]].append(body)
+        logger.info("%s: %s made %s for %s", self.design.name, self.feature.name if self.feature else "?", made, missing)
 
     def make(self, command: str, params: dict, operation: str) -> tuple[bool, object, str]:
         """
@@ -1804,12 +1888,16 @@ class Builder:
         - Whether it worked, SolidCraft's refusal if not, and a note for the
           report when the material was made but not joined.
         """
+        before = set(self.bodies)
         ok, error = self.session.execute(command, params | self.bodies_for(operation))
+        if ok:
+            self.note_made(before)
         if ok or operation != "join" or not self.bodies:
             return ok, error, ""
         apart, _ = self.session.execute(command, params | {"operation": "new"} | self.bodies_for("new"))
         if not apart:
             return False, error, ""
+        self.note_made(before)
         logger.warning("%s: SolidCraft refused to join %s, so it is a body of its own: %s", self.design.name, params.get("name"), error)
         return True, error, f"made as a body of its own, which SolidCraft refused to join to the rest ({error})"
 
@@ -2593,14 +2681,16 @@ class Builder:
             probes = [np.array(face[key], float) + into * thickness / 2.0 * np.array(normal, float) for key in ("point", "centroid")]
             if not any(final.inside(p) for p in probes):
                 opened.append(face)
-        wanted = (definition.get("removed_faces") or {}).get("value", {}).get("faces")
+        # The removed faces are a native id or a bare list when they were not resolved.
+        removed = (definition.get("removed_faces") or {}).get("value")
+        wanted = removed.get("faces") if isinstance(removed, dict) else None
         params = {
             "faces": [numbers(face["point"]) for face in opened],
             "thickness": f"{round(thickness, 6)} mm",
             "direction": "outside" if outward else "inside",
         }
         if not opened:
-            params["body"] = self.bodies[0]
+            params["body"] = (self.own_bodies() or self.bodies)[0]
         logger.debug("%s: %s opens %s", self.design.name, feature.name, [face.get("name") for face in opened])
         ok, error = self.session.execute("solid.shell", params)
         if not ok:

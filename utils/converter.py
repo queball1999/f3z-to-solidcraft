@@ -32,7 +32,7 @@ from .conversion_common import (
 )
 from .conversion_errors import ConversionError
 from .freecad_import import FREECAD_SUFFIXES, check_import, import_freecad, import_report, is_freecad, save_import
-from .fusion_design import Design, dump_cadir, read_design
+from .fusion_design import Design, cadmpeg_version, dump_cadir, read_design
 from .logging_utils import AppLogger
 from .solid_oracle import Mesh
 from .solvecraft_session import Config, Session, load_config
@@ -226,9 +226,14 @@ def convert_to_step(config: Config, part: Part) -> Path | None:
     - The STEP file, or None when cadmpeg could not write one.
     """
     step = part.design.f3d.with_suffix(".step")
+    command = [str(config.cadmpeg), "convert", str(part.design.f3d), "--input-format", "f3d", "-o", str(step)]
+    # cadmpeg 0.5 refuses to write past an error unless told to; from 0.6 on it
+    # writes unless told not to, and has no such option.
+    if cadmpeg_version(config.cadmpeg)[:2] < (0, 6):
+        command.append("--allow-errors")
     try:
         run = subprocess.run(
-            [str(config.cadmpeg), "convert", str(part.design.f3d), "--input-format", "f3d", "-o", str(step), "--allow-errors"],
+            command,
             capture_output=True,
             text=True,
             encoding="utf-8",

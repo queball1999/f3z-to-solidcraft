@@ -65,7 +65,7 @@ help:
 	@echo   make create-venv     - Create the Python environment if missing and install dependencies
 	@echo   make recreate-venv   - Delete and rebuild the Python environment from scratch
 	@echo   make activate-venv   - Print the command to activate the Python environment
-	@echo   make cadmpeg         - Build and install cadmpeg if missing (about 10 minutes)
+	@echo   make cadmpeg         - Build and install cadmpeg if missing (about 15 minutes)
 	@echo   make check           - Check that Python, ezf3d, cadmpeg and SolidCraft are all usable
 	@echo   make lint            - Run flake8 on the project's own code
 	@echo   make log             - Show the end of the log file

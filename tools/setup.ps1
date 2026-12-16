@@ -37,21 +37,13 @@ $ProjectDir = Split-Path -Parent $PSScriptRoot
 $AppDir = Join-Path $env:LOCALAPPDATA 'f3z-to-solidcraft'
 $VenvDir = Join-Path $AppDir 'venv'
 $VenvPython = Join-Path $VenvDir 'Scripts\python.exe'
-# cadmpeg 0.5.5 refuses Fusion manifest revisions 16 to 18, which it reads with the
-# same grammar as 15 and 19; later releases change the dump's layout. So 0.5.5 is
-# built from source with those revisions added, into a folder of its own.
-# It also takes a board model Fusion makes from an electronics design as the
-# document's design: that asset is the only design there, under a sub-type.
-$CadmpegDir = Join-Path $AppDir 'cadmpeg-0.5.5-rev18-pcb'
-$CadmpegSource = Join-Path $AppDir 'src\cadmpeg-0.5.5'
-$CadmpegRepo = 'https://github.com/cadmpeg/cadmpeg'
-$CadmpegManifest = 'crates\cadmpeg-codec-f3d\src\manifest.rs'
-$CadmpegRevisionsOld = '11 | 12 | 13 | 14 | 15 | 19 | 20 =>'
-$CadmpegRevisionsNew = '11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 =>'
-$CadmpegDesignOld = 'header.asset_type == DESIGN_ASSET_TYPE && header.fusion_subtype.is_none()'
-$CadmpegDesignNew = 'header.asset_type == DESIGN_ASSET_TYPE && header.fusion_subtype.as_deref().map_or(true, |subtype| subtype == "PCBAssetSubType")'
+# cadmpeg reads the Fusion timeline. 0.7.8 reads every manifest revision and the
+# board model of an electronics design as released, so it is installed from
+# crates.io into a folder of its own. The converter also still reads the dump of
+# a 0.5.5 built by an earlier setup.
+$CadmpegDir = Join-Path $AppDir 'cadmpeg-0.7.8'
 $Cadmpeg = Join-Path $CadmpegDir 'bin\cadmpeg.exe'
-$CadmpegVersion = '0.5.5'
+$CadmpegVersion = '0.7.8'
 $LogFile = Join-Path $AppDir 'logs\setup.log'
 
 # ezf3d needs Python 3.13; uv fetches it if it is not installed.
@@ -161,43 +153,15 @@ function Install-Venv {
 function Install-Cadmpeg {
     <#
     .SYNOPSIS
-    Builds and installs cadmpeg 0.5.5, patched to read manifest revisions 16 to 18 and board models, if it is missing (about 16 minutes).
+    Builds and installs cadmpeg 0.7.8 from crates.io, if it is missing (about 15 minutes).
     #>
     if (Test-Path -LiteralPath $Cadmpeg) {
         Write-Log "cadmpeg already installed at $Cadmpeg"
         return
     }
     Assert-Command -Name 'cargo' -Hint 'Install Rust from https://rustup.rs/'
-    Assert-Command -Name 'git' -Hint 'Install Git from https://git-scm.com/'
-    if (-not (Test-Path -LiteralPath $CadmpegSource)) {
-        Write-Log "Fetching the cadmpeg $CadmpegVersion source"
-        Invoke-Tool -FilePath 'git' -Arguments @('clone', '--quiet', '--depth', '1', '--branch', "v$CadmpegVersion", $CadmpegRepo, $CadmpegSource)
-    }
-    $manifest = Join-Path $CadmpegSource $CadmpegManifest
-    try {
-        $text = [System.IO.File]::ReadAllText($manifest)
-    }
-    catch {
-        Write-Log -Level ERROR -Message "Could not read $manifest : $_"
-        throw
-    }
-    if ($text.Contains($CadmpegRevisionsOld)) {
-        Write-Log 'Adding manifest revisions 16 to 18 to cadmpeg'
-        [System.IO.File]::WriteAllText($manifest, $text.Replace($CadmpegRevisionsOld, $CadmpegRevisionsNew))
-    }
-    elseif (-not $text.Contains($CadmpegRevisionsNew)) {
-        throw "$manifest does not list the manifest revisions where expected; the patch cannot be applied"
-    }
-    $text = [System.IO.File]::ReadAllText($manifest)
-    if ($text.Contains($CadmpegDesignOld)) {
-        Write-Log 'Letting cadmpeg read the board model of an electronics design'
-        [System.IO.File]::WriteAllText($manifest, $text.Replace($CadmpegDesignOld, $CadmpegDesignNew))
-    }
-    elseif (-not $text.Contains($CadmpegDesignNew)) {
-        throw "$manifest does not pick the design asset where expected; the patch cannot be applied"
-    }
-    Write-Log "Building cadmpeg $CadmpegVersion with revisions 16 to 18 (about 16 minutes)"
-    Invoke-Tool -FilePath 'cargo' -Arguments @("+$RustToolchain", 'install', '--path', (Join-Path $CadmpegSource 'crates\cadmpeg'), '--locked', '--root', $CadmpegDir)
+    Write-Log "Building cadmpeg $CadmpegVersion (about 15 minutes)"
+    Invoke-Tool -FilePath 'cargo' -Arguments @("+$RustToolchain", 'install', 'cadmpeg', '--version', $CadmpegVersion, '--locked', '--root', $CadmpegDir)
 }
 
 function Test-Setup {
